@@ -1781,63 +1781,190 @@ function hideToast(){const t=document.getElementById('uploadToast');t.className=
 const SYNC_KEY      = 'pgb-masterlist-data';
 const SYNC_KEY_REG  = 'pgb-reg-data';
 const SYNC_KEY_META = 'pgb-sync-meta';
+const GIST_ID_KEY   = 'pgb-gist-id';
+const GIST_TOKEN_KEY= 'pgb-gist-token';
 
-function showSyncToast(msg, type='ok', dur=3500) {
+function showSyncToast(msg, type='ok', dur=4000) {
   const t = document.getElementById('syncToast');
   t.textContent = msg; t.className = 'sync-toast show ' + type;
   clearTimeout(t._timer);
   t._timer = setTimeout(()=>{ t.className='sync-toast'; }, dur);
 }
-
 function setSyncStatus(msg) {
   const el = document.getElementById('syncStatus');
   if (el) el.textContent = msg;
 }
 
-function syncNow() {
+/* ── GitHub Gist helpers ── */
+function getGistCreds() {
+  return {
+    token: localStorage.getItem(GIST_TOKEN_KEY) || '',
+    gistId: localStorage.getItem(GIST_ID_KEY)   || ''
+  };
+}
+
+async function pushToGist(token, gistId, payload) {
+  const body = { files: { 'pgb_data.json': { content: JSON.stringify(payload) } } };
+  if (gistId) {
+    // Update existing gist
+    const r = await fetch(`https://api.github.com/gists/${gistId}`, {
+      method: 'PATCH',
+      headers: { Authorization: `token ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (!r.ok) throw new Error(`Gist update failed: ${r.status}`);
+    return gistId;
+  } else {
+    // Create new gist
+    body.description = 'PGB Dashboard Data';
+    body.public = false;
+    const r = await fetch('https://api.github.com/gists', {
+      method: 'POST',
+      headers: { Authorization: `token ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (!r.ok) throw new Error(`Gist create failed: ${r.status}`);
+    const data = await r.json();
+    return data.id;
+  }
+}
+
+async function pullFromGist(token, gistId) {
+  const r = await fetch(`https://api.github.com/gists/${gistId}`, {
+    headers: { Authorization: `token ${token}` }
+  });
+  if (!r.ok) throw new Error(`Gist fetch failed: ${r.status}`);
+  const data = await r.json();
+  const raw = data.files['pgb_data.json']?.content;
+  if (!raw) throw new Error('No data file found in Gist');
+  return JSON.parse(raw);
+}
+
+/* ── Settings modal for token/gist ── */
+function openSyncSettings() {
+  const { token, gistId } = getGistCreds();
+  const existing = `
+    <div style="font-size:12px;color:#64748b;margin-bottom:16px">
+      Enter your GitHub Personal Access Token (with <b>gist</b> scope) to enable cross-device sync.
+      <br><a href="https://github.com/settings/tokens/new?scopes=gist&description=PGB+Dashboard" target="_blank" style="color:#2563eb">→ Create token on GitHub</a>
+    </div>
+    <div style="margin-bottom:12px">
+      <label style="font-size:11px;font-weight:700;color:#475569;display:block;margin-bottom:4px">GITHUB TOKEN</label>
+      <input id="syncTokenInput" type="password" value="${token}" placeholder="ghp_xxxxxxxxxxxx"
+        style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;box-sizing:border-box"/>
+    </div>
+    <div style="margin-bottom:16px">
+      <label style="font-size:11px;font-weight:700;color:#475569;display:block;margin-bottom:4px">GIST ID <span style="font-weight:400">(leave blank to auto-create)</span></label>
+      <input id="syncGistInput" value="${gistId}" placeholder="auto-created on first save"
+        style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;box-sizing:border-box"/>
+    </div>
+    <div style="display:flex;gap:8px">
+      <button onclick="saveSyncCreds()" style="flex:1;padding:9px;background:#2563eb;color:#fff;border:none;border-radius:6px;font-weight:700;cursor:pointer">Save Credentials</button>
+      <button onclick="document.getElementById('syncSettingsModal').style.display='none'" style="padding:9px 16px;background:#f1f5f9;border:none;border-radius:6px;cursor:pointer">Cancel</button>
+    </div>`;
+  let modal = document.getElementById('syncSettingsModal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'syncSettingsModal';
+    modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:9999;display:flex;align-items:center;justify-content:center';
+    document.body.appendChild(modal);
+  }
+  modal.innerHTML = `<div style="background:#fff;border-radius:12px;padding:24px;width:420px;max-width:90vw;box-shadow:0 20px 60px rgba(0,0,0,0.3)">
+    <div style="font-weight:800;font-size:15px;color:#1e293b;margin-bottom:4px">☁ Cloud Sync Setup</div>
+    ${existing}
+  </div>`;
+  modal.style.display = 'flex';
+}
+
+function saveSyncCreds() {
+  const token  = document.getElementById('syncTokenInput').value.trim();
+  const gistId = document.getElementById('syncGistInput').value.trim();
+  if (!token) { alert('Please enter a GitHub token.'); return; }
+  localStorage.setItem(GIST_TOKEN_KEY, token);
+  if (gistId) localStorage.setItem(GIST_ID_KEY, gistId);
+  document.getElementById('syncSettingsModal').style.display = 'none';
+  showSyncToast('✅ Credentials saved — click ☁ Sync to push data', 'ok');
+}
+
+async function syncNow() {
+  const { token, gistId } = getGistCreds();
+  if (!token) { openSyncSettings(); return; }
+
   const btn = document.getElementById('syncBtn');
-  btn.className = 'sync-btn syncing';
-  btn.textContent = '⟳ Saving…';
-  setSyncStatus('Saving…');
+  btn.className = 'sync-btn syncing'; btn.textContent = '⟳ Syncing…';
+  setSyncStatus('Syncing…');
   try {
     const employees = window._PGB_EMPLOYEES || [];
     const reg       = window._PGB_REG       || [];
     if (!employees.length) {
-      showSyncToast('⚠ No data to save. Upload a masterlist first.', 'err');
-      btn.className='sync-btn'; btn.textContent='💾 Save'; return;
+      showSyncToast('⚠ No data to sync. Upload a masterlist first.', 'err');
+      btn.className='sync-btn'; btn.textContent='☁ Sync'; return;
     }
     const meta = { count: employees.length, regCount: reg.length, updatedAt: new Date().toISOString(), updatedBy: currentUser || 'admin' };
+    const payload = { employees, reg, meta };
+
+    // Save locally first
     localStorage.setItem(SYNC_KEY,      JSON.stringify(employees));
     localStorage.setItem(SYNC_KEY_REG,  JSON.stringify(reg));
     localStorage.setItem(SYNC_KEY_META, JSON.stringify(meta));
-    const ts = new Date().toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
-    setSyncStatus(`✅ Saved ${employees.length} records · ${ts}`);
-    showSyncToast(`✅ Data saved locally — ${employees.length} employees · ${reg.length} reg records`, 'ok');
-    btn.className='sync-btn'; btn.textContent='💾 Save';
+
+    // Push to GitHub Gist
+    const newGistId = await pushToGist(token, gistId, payload);
+    if (newGistId !== gistId) {
+      localStorage.setItem(GIST_ID_KEY, newGistId);
+      showSyncToast(`✅ Gist created! ID: ${newGistId} — share this ID with other devices`, 'ok', 8000);
+    } else {
+      const ts = new Date().toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
+      setSyncStatus(`☁ Synced ${employees.length} records · ${ts}`);
+      showSyncToast(`☁ Synced ${employees.length} employees · ${reg.length} reg records — all devices updated`, 'ok');
+    }
+    btn.className='sync-btn'; btn.textContent='☁ Sync';
   } catch(err) {
-    setSyncStatus('❌ Save failed');
-    showSyncToast('❌ Save failed: ' + err.message, 'err', 5000);
-    btn.className='sync-btn error'; btn.textContent='💾 Save';
-    setTimeout(()=>{ btn.className='sync-btn'; btn.textContent='💾 Save'; }, 3000);
+    // Fall back to local save only
+    setSyncStatus('⚠ Cloud sync failed — saved locally');
+    showSyncToast('⚠ Cloud sync failed: ' + err.message + ' — data saved locally only', 'err', 6000);
+    btn.className='sync-btn'; btn.textContent='☁ Sync';
   }
 }
 
-function loadSyncedData() {
+async function loadSyncedData() {
+  const { token, gistId } = getGistCreds();
+  // Try cloud first if credentials exist
+  if (token && gistId) {
+    try {
+      setSyncStatus('☁ Loading from cloud…');
+      const payload = await pullFromGist(token, gistId);
+      if (payload.employees?.length) {
+        window._PGB_EMPLOYEES = payload.employees;
+        window._PGB_REG       = payload.reg || [];
+        // Also cache locally
+        localStorage.setItem(SYNC_KEY,      JSON.stringify(payload.employees));
+        localStorage.setItem(SYNC_KEY_REG,  JSON.stringify(payload.reg || []));
+        localStorage.setItem(SYNC_KEY_META, JSON.stringify(payload.meta || {}));
+        const ts = new Date(payload.meta?.updatedAt || Date.now()).toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+        setSyncStatus(`☁ ${payload.employees.length} records · ${ts}`);
+        showSyncToast(`☁ Loaded ${payload.employees.length} employees from cloud · last updated ${ts}`, 'ok', 4000);
+        return true;
+      }
+    } catch(e) {
+      setSyncStatus('⚠ Cloud load failed — trying local…');
+    }
+  }
+  // Fall back to localStorage
   try {
     const metaRaw = localStorage.getItem(SYNC_KEY_META);
-    if (!metaRaw) { setSyncStatus('No saved data found'); return false; }
+    if (!metaRaw) { setSyncStatus('No saved data — upload a CSV to begin'); return false; }
     const meta = JSON.parse(metaRaw);
     const empRaw = localStorage.getItem(SYNC_KEY);
-    const regRaw = localStorage.getItem(SYNC_KEY_REG);
     if (!empRaw) return false;
     const employees = JSON.parse(empRaw);
-    const reg       = regRaw ? JSON.parse(regRaw) : [];
+    const reg = JSON.parse(localStorage.getItem(SYNC_KEY_REG) || '[]');
     if (!employees.length) return false;
     window._PGB_EMPLOYEES = employees;
-    window._PGB_REG       = reg;
+    window._PGB_REG = reg;
     const ts = new Date(meta.updatedAt).toLocaleString('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
-    setSyncStatus(`💾 Loaded ${employees.length} records · ${ts}`);
-    showSyncToast(`💾 Loaded saved data: ${employees.length} employees, last saved ${ts}`, 'ok', 4000);
+    setSyncStatus(`💾 ${employees.length} records · ${ts}`);
+    showSyncToast(`💾 Loaded ${employees.length} employees from local storage`, 'ok', 3000);
     return true;
   } catch(e) {
     setSyncStatus('Could not load saved data');
@@ -1845,10 +1972,10 @@ function loadSyncedData() {
   }
 }
 
-function initWithSync() {
-  const loaded = loadSyncedData();
-  if (!loaded && window._PGB_EMPLOYEES && window._PGB_EMPLOYEES.length) {
-    setSyncStatus(`📁 Sample data · ${(window._PGB_EMPLOYEES||[]).length} records`);
+async function initWithSync() {
+  const loaded = await loadSyncedData();
+  if (!loaded && window._PGB_EMPLOYEES?.length) {
+    setSyncStatus(`📁 Sample data · ${window._PGB_EMPLOYEES.length} records`);
   }
   initApp();
 }
